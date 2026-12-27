@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -169,7 +170,9 @@ class Store:
         except OSError:
             for source, target in reversed(moved):
                 shutil.move(target, source)
-            shutil.rmtree(place, ignore_errors=True)
+            with contextlib.suppress(OSError):
+                (place / "info.json").unlink()
+                place.rmdir()
             raise
 
         def change(state: State) -> None:
@@ -278,19 +281,25 @@ def _mirror(source: Path, target: Path) -> None:
             return
         if original.st_size == copy.st_size and original.st_mtime == copy.st_mtime:
             return
+    _place(source, target)
+
+
+def _place(source: Path, target: Path) -> None:
+    """Hard link a file, or copy it where links are not possible.
+
+    The target appears complete or not at all.
+    """
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary: Path = target.with_name(f".{target.name}.new")
     temporary.unlink(missing_ok=True)
-    _link_or_copy(source, temporary)
-    os.replace(temporary, target)
-
-
-def _link_or_copy(source: Path, target: Path) -> None:
-    """Hard link a file, or copy it where links are not possible."""
     try:
-        os.link(source, target)
-    except OSError:
-        shutil.copy2(source, target)
+        try:
+            os.link(source, temporary)
+        except OSError:
+            shutil.copy2(source, temporary)
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _put_back(place: Path, session_id: str, folder: str) -> Path:
@@ -306,10 +315,8 @@ def _put_back(place: Path, session_id: str, folder: str) -> Path:
     files: list[tuple[Path, Path]] = _session_files(place / transcript.name)
     for source, relative in reversed(files):
         target: Path = project / relative
-        if target.exists():
-            continue
-        target.parent.mkdir(parents=True, exist_ok=True)
-        _link_or_copy(source, target)
+        if not target.exists():
+            _place(source, target)
     os.utime(transcript)
     return transcript
 

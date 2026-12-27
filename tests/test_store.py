@@ -217,6 +217,49 @@ def test_a_failed_delete_leaves_everything_in_place(
     assert list(store.trash.iterdir()) == []
 
 
+def test_a_failed_delete_never_discards_what_it_moved(
+    home: Path, store: Store, make_session: MakeSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Between disks, a move can fail after copying. That copy is kept."""
+    session: Session = load(make_session())
+    add_extras(home, session.id)
+    move = shutil.move
+
+    def fail_after_copying(source: Path, target: Path) -> object:
+        """Copy the folder, then fail to remove the original."""
+        if source == session.path.with_suffix(""):
+            shutil.copytree(source, target)
+            raise OSError("not permitted")
+        return move(source, target)
+
+    monkeypatch.setattr(store_module.shutil, "move", fail_after_copying)
+    with pytest.raises(OSError, match="not permitted"):
+        store.delete(session)
+    assert session.path.is_file()
+    assert [path.read_text() for path in store.trash.rglob("a.jsonl")] == ["subagent"]
+
+
+def test_a_failed_restore_leaves_no_half_file(
+    store: Store, make_session: MakeSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With a full disk, the session stays in the trash and can be tried again."""
+
+    def fill_the_disk(_: Path, target: Path) -> None:
+        """Write a part and fail."""
+        target.write_text("half")
+        raise OSError("disk full")
+
+    session: Session = load(make_session())
+    item: TrashItem = store.delete(session)
+    with monkeypatch.context() as patch:
+        patch.setattr(store_module.os, "link", fill_the_disk)
+        patch.setattr(store_module.shutil, "copy2", fill_the_disk)
+        with pytest.raises(OSError, match="disk full"):
+            store.restore(item)
+    assert list(session.path.parent.iterdir()) == []
+    assert store.restore(item) == session.path
+
+
 def test_purge_is_final(store: Store, make_session: MakeSession) -> None:
     """Only the chosen session disappears."""
     first: TrashItem = store.delete(load(make_session(title="one")))
