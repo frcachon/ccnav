@@ -11,10 +11,10 @@ Run `ccnav` in any directory. It shows the sessions of that directory first, the
 You need Python 3.10 or later, macOS or Linux, and Claude Code.
 
 ```sh
-uv tool install git+https://github.com/frcachon/ccnav
+uv tool install ccnav
 ```
 
-`pipx install git+https://github.com/frcachon/ccnav` works too.
+`pipx install ccnav` works too.
 
 ## Keys
 
