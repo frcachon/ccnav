@@ -22,6 +22,7 @@ uv tool install ccnav
 |---|---|
 | `↑` `↓` | Move |
 | `Enter`, `o` | Open the session in its directory, or go to it if it is already open |
+| `O` | The same, in a new tab. Only inside tmux and cmux |
 | `p` | Pin or unpin in its directory `◆` |
 | `g` | Pin or unpin globally `★` |
 | `r` | Rename, like `/rename` inside Claude Code |

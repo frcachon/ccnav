@@ -45,12 +45,10 @@ def main() -> None:
 def launch(request: Launch, command: str) -> NoReturn:
     """Replace ccnav with Claude Code, in the directory of the session."""
     try:
-        arguments: list[str] = shlex.split(command)
-        if request.session_id:
-            arguments += ["--resume", request.session_id]
+        arguments: list[str] = request.arguments(command)
         os.chdir(request.cwd)
         os.environ["PWD"] = request.cwd
-        os.execvp(os.path.expanduser(arguments[0]), arguments)
+        os.execvp(arguments[0], arguments)
     except (OSError, ValueError) as error:
         sys.exit(f"ccnav: could not run '{command}' in {request.cwd}: {error}")
 

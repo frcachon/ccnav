@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import subprocess
 from dataclasses import dataclass, replace
@@ -24,7 +25,7 @@ from ccnav.claude_files import Details, OpenSession, SeenFiles, Session
 from ccnav.dialogs import ConfirmDialog, HelpDialog, RenameDialog, TrashDialog
 from ccnav.session_list import SessionList, fit
 from ccnav.store import Scope, Store
-from ccnav.terminals import show_terminal
+from ccnav.terminals import has_tabs, open_tab, show_terminal
 
 SESSION_HINTS: list[tuple[str, str]] = [
     ("o", "open"),
@@ -32,6 +33,7 @@ SESSION_HINTS: list[tuple[str, str]] = [
     ("g", "global pin"),
     ("r", "rename"),
     ("d", "delete"),
+    ("O", "new tab"),
     ("n", "new"),
     ("c", "copy"),
     ("space", "collapse"),
@@ -59,6 +61,12 @@ class Launch:
 
     cwd: str
     session_id: str | None = None
+
+    def arguments(self, command: str) -> list[str]:
+        """Return the program to run and its options, given the saved command."""
+        program, *options = shlex.split(command)
+        resume: list[str] = ["--resume", self.session_id] if self.session_id else []
+        return [os.path.expanduser(program), *options, *resume]
 
 
 class TopBar(Widget):
@@ -142,6 +150,7 @@ class CcnavApp(App[Launch]):
     BINDINGS = [
         Binding("enter", "choose", show=False),
         Binding("o", "open", show=False),
+        Binding("O", "open(True)", show=False),
         Binding("p", "pin('directory')", show=False),
         Binding("g", "pin('global')", show=False),
         Binding("r", "rename", show=False),
@@ -218,8 +227,8 @@ class CcnavApp(App[Launch]):
             return
         self.action_open()
 
-    def action_open(self) -> None:
-        """Close ccnav and resume the selected session, or go to it if it is already open."""
+    def action_open(self, in_tab: bool = False) -> None:
+        """Resume the selected session here or in a new tab, or go to it if it is already open."""
         session: Session | None = self._usable_session()
         if session is None:
             return
@@ -229,17 +238,22 @@ class CcnavApp(App[Launch]):
             return
         if not self._directory_exists(session.cwd):
             return
+        if in_tab and not has_tabs():
+            text = "New tabs only work inside tmux and cmux. Press o to open it here."
+            self.notify(text, severity="warning", markup=False)
+            return
         if opened is None:
-            self._resume(session)
+            self._resume(session, in_tab)
             return
 
         def resume(accepted: object) -> None:
             """Open it once confirmed."""
             if accepted is True:
-                self._resume(session)
+                self._resume(session, in_tab)
 
-        text: str = f"{session.name}\n\nAnother terminal has it open (process {opened.pid})."
-        self.push_screen(ConfirmDialog("Open it here too?", text), resume)
+        text = f"{session.name}\n\nAnother terminal has it open (process {opened.pid})."
+        title: str = "Open it in a new tab too?" if in_tab else "Open it here too?"
+        self.push_screen(ConfirmDialog(title, text), resume)
 
     def action_new(self) -> None:
         """Close ccnav and start a session in the selected directory."""
@@ -554,15 +568,33 @@ class CcnavApp(App[Launch]):
         self.notify(f"{place} no longer exists", severity="error", markup=False)
         return False
 
-    def _resume(self, session: Session) -> None:
-        """Close ccnav to resume a session, restoring it first if needed."""
+    def _resume(self, session: Session, in_tab: bool) -> None:
+        """Resume a session, restoring it first if needed."""
         if session.saved_copy:
             try:
                 self.store.restore_copy(session)
             except OSError as error:
                 self._report("Could not restore the saved copy", error)
                 return
-        self.exit(Launch(session.cwd or self.here, session.id))
+        request: Launch = Launch(session.cwd or self.here, session.id)
+        if in_tab:
+            self._launch_in_tab(request)
+            return
+        self.exit(request)
+
+    def _launch_in_tab(self, request: Launch) -> None:
+        """Run Claude Code in a new tab, leaving ccnav open."""
+        command: str = self.store.state.command
+        try:
+            arguments: list[str] = request.arguments(command)
+        except ValueError:
+            arguments = []
+        if not arguments or shutil.which(arguments[0]) is None:
+            self.notify(f"Could not run '{command}'", severity="error", markup=False)
+        elif open_tab(request.cwd, arguments):
+            self.notify("Opened in a new tab", markup=False)
+        else:
+            self.notify("Could not open a new tab", severity="error", markup=False)
 
     def _delete(self, session: Session) -> None:
         """Move a session to the trash."""

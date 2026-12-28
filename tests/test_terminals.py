@@ -1,6 +1,7 @@
 """Tests for finding a terminal, with fake programs in the PATH."""
 
 import json
+import os
 from collections.abc import Callable
 from pathlib import Path
 
@@ -103,6 +104,46 @@ def test_only_from_inside(fake: FakeProgram, calls: Path) -> None:
     fake("cmux", TREE)
     assert not terminals.show_terminal(12)
     assert focused(calls) == []
+
+
+def test_new_tab_in_cmux(
+    home: Path, fake: FakeProgram, calls: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It opens next to ccnav, and the line is safe to type in a shell."""
+    assert not terminals.has_tabs()
+    monkeypatch.setenv("CMUX_WORKSPACE_ID", "x")
+    assert terminals.has_tabs()
+    fake("cmux", "OK")
+    assert terminals.open_tab("/it's here", ["claude", "--mode", "a b", "--resume", "id"])
+    place: str = "cmux new-surface --working-directory /it's here --focus true --command"
+    assert calls.read_text() == f"{place} env claude --mode 'a b' --resume id\n"
+    calls.unlink()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/my config")
+    assert terminals.open_tab("/x", ["claude"])
+    assert calls.read_text().endswith(" env 'CLAUDE_CONFIG_DIR=/my config' claude\n")
+
+
+def test_new_tab_in_tmux(fake: FakeProgram, calls: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Inside tmux it is a tmux window, which finds the same programs as ccnav."""
+    monkeypatch.setenv("TMUX", "x")
+    monkeypatch.setenv("CMUX_WORKSPACE_ID", "x")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/config")
+    fake("tmux", "")
+    fake("cmux", "OK")
+    assert terminals.has_tabs()
+    assert terminals.open_tab("/x", ["claude", "--resume", "id"])
+    settings: str = f"CLAUDE_CONFIG_DIR=/config PATH={os.environ['PATH']}"
+    assert calls.read_text() == f"tmux new-window -c /x env {settings} claude --resume id\n"
+
+
+@pytest.mark.parametrize("place", ["TMUX", "CMUX_WORKSPACE_ID"])
+def test_a_tab_that_cannot_be_opened(
+    home: Path, fake: FakeProgram, monkeypatch: pytest.MonkeyPatch, place: str
+) -> None:
+    """A failure is reported instead of ignored."""
+    monkeypatch.setenv(place, "x")
+    monkeypatch.setenv("PATH", str(home / "bin"))
+    assert not terminals.open_tab("/x", ["claude"])
 
 
 @pytest.mark.parametrize("terminal", ["", "??\n", "?\n", "ttys009\n"])

@@ -2,6 +2,7 @@
 
 import json
 import os
+import sys
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
@@ -158,6 +159,120 @@ async def test_a_closed_session_is_not_looked_for(
         (home / ".claude" / "sessions" / f"{os.getpid()}.json").unlink()
         await press(pilot, "o")
     assert app.return_value == Launch(str(home / "here"), session_id)
+
+
+@pytest.fixture
+def tabs(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, list[str]]]:
+    """Pretend to be somewhere with tabs, and return the ones that were opened."""
+    opened: list[tuple[str, list[str]]] = []
+
+    def open_tab(cwd: str, arguments: list[str]) -> bool:
+        """Take note of the tab."""
+        opened.append((cwd, arguments))
+        return True
+
+    monkeypatch.setattr(app_module, "has_tabs", lambda: True)
+    monkeypatch.setattr(app_module, "open_tab", open_tab)
+    return opened
+
+
+async def test_open_in_a_new_tab(
+    home: Path,
+    start: StartApp,
+    make_session: MakeSession,
+    tabs: list[tuple[str, list[str]]],
+) -> None:
+    """It uses the saved command and ccnav stays open."""
+    make_session("here", "a")
+    session_id: str = make_session("other", "b", hours=9)
+    Store().set_command(f"{sys.executable} --mode auto")
+    app: CcnavApp = start()
+    async with app.run_test() as pilot:
+        await press(pilot, "home", "O")
+        assert tabs == []
+        await press(pilot, "end", "O")
+        command: list[str] = [sys.executable, "--mode", "auto", "--resume", session_id]
+        assert tabs == [(str(home / "other"), command)]
+        assert "Opened in a new tab" in messages(app)
+        assert app.is_running
+        assert selected(app) == "b"
+
+
+async def test_new_tab_for_a_session_that_is_open(
+    home: Path,
+    start: StartApp,
+    make_session: MakeSession,
+    tabs: list[tuple[str, list[str]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """It goes to it. If it cannot, it asks before opening it twice."""
+    session_id: str = make_session("here", "a")
+    Store().set_command(sys.executable)
+    open_in_terminal(home, session_id, os.getpid())
+    app: CcnavApp = start()
+    async with app.run_test() as pilot:
+        monkeypatch.setattr(app_module, "show_terminal", lambda pid: True)
+        await press(pilot, "O")
+        assert "took you there" in messages(app)
+        monkeypatch.setattr(app_module, "show_terminal", lambda pid: False)
+        await press(pilot, "O")
+        assert isinstance(app.screen, ConfirmDialog)
+        await press(pilot, "n")
+        assert tabs == []
+        await press(pilot, "O", "y")
+        assert tabs == [(str(home / "here"), [sys.executable, "--resume", session_id])]
+        assert app.is_running
+
+
+async def test_new_tab_restores_a_saved_copy(
+    home: Path,
+    start: StartApp,
+    make_session: MakeSession,
+    tabs: list[tuple[str, list[str]]],
+) -> None:
+    """Claude Code needs the original back, and the list notices it."""
+    session_id: str = make_session("here", "a")
+    Store().set_command(sys.executable)
+    Store().pin(claude_files.list_sessions()[0], "directory")
+    path: Path = transcript(home, "here", session_id)
+    path.unlink()
+    app: CcnavApp = start()
+    async with app.run_test() as pilot:
+        assert app.session_list.session.saved_copy
+        await press(pilot, "O")
+        assert path.is_file()
+        assert len(tabs) == 1
+        app._look_again()
+        await pilot.pause()
+        assert not app.session_list.session.saved_copy
+
+
+@pytest.mark.parametrize("command", ["no-such-program", "claude 'x"])
+async def test_new_tab_problems(
+    home: Path,
+    start: StartApp,
+    make_session: MakeSession,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+) -> None:
+    """Every reason not to open it is explained, and nothing closes."""
+    make_session("here", "a")
+    app: CcnavApp = start()
+    async with app.run_test() as pilot:
+        await press(pilot, "O")
+        assert "only work inside tmux and cmux" in messages(app)
+        monkeypatch.setattr(app_module, "has_tabs", lambda: True)
+        app.store.set_command(command)
+        await press(pilot, "O")
+        assert f"Could not run '{command}'" in messages(app)
+        app.store.set_command(sys.executable)
+        monkeypatch.setattr(app_module, "open_tab", lambda cwd, arguments: False)
+        await press(pilot, "O")
+        assert "Could not open a new tab" in messages(app)
+        (home / "here").rmdir()
+        await press(pilot, "O")
+        assert "no longer exists" in messages(app)
+        assert app.is_running
 
 
 async def test_open_without_its_directory(

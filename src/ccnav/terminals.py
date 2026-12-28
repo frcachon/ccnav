@@ -1,4 +1,4 @@
-"""Find the terminal where a process runs and bring it to the front.
+"""Go to the terminal where a process runs, or open a new tab.
 
 Only tmux and cmux are supported, and only when ccnav runs inside them.
 """
@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 from collections.abc import Iterator
 from typing import Any
@@ -20,6 +21,27 @@ def show_terminal(pid: int) -> bool:
     if not terminal.strip("?"):
         return False
     return _show_in_tmux(terminal) or _show_in_cmux(terminal)
+
+
+def has_tabs() -> bool:
+    """Tell whether ccnav runs somewhere it can open tabs."""
+    return "TMUX" in os.environ or "CMUX_WORKSPACE_ID" in os.environ
+
+
+def open_tab(cwd: str, arguments: list[str]) -> bool:
+    """Run a program in a new tab, go to it, and tell whether it worked.
+
+    The program goes through ``env`` so that shell aliases and functions with
+    the same name do not change what runs.
+    """
+    config: str | None = os.environ.get("CLAUDE_CONFIG_DIR")
+    settings: list[str] = [f"CLAUDE_CONFIG_DIR={config}"] if config else []
+    if "TMUX" in os.environ:
+        settings.append(f"PATH={os.environ.get('PATH', os.defpath)}")
+        return _run("tmux", "new-window", "-c", cwd, "env", *settings, *arguments) is not None
+    line: str = shlex.join(["env", *settings, *arguments])
+    place: tuple[str, ...] = ("--working-directory", cwd, "--focus", "true")
+    return _run("cmux", "new-surface", *place, "--command", line) is not None
 
 
 def _show_in_tmux(terminal: str) -> bool:
