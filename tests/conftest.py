@@ -23,6 +23,8 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("HOME", str(folder))
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    monkeypatch.delenv("TMUX", raising=False)
+    monkeypatch.delenv("CMUX_WORKSPACE_ID", raising=False)
     return folder
 
 
@@ -83,8 +85,9 @@ def transcript(home: Path, directory: str, session_id: str) -> Path:
     return home / ".claude" / "projects" / folder / f"{session_id}.jsonl"
 
 
-def open_in_terminal(home: Path, session_id: str, pid: int) -> None:
+def open_in_terminal(home: Path, session_id: str, pid: int, status: str = "idle") -> None:
     """Mark a session as open in a process."""
     folder: Path = home / ".claude" / "sessions"
     folder.mkdir(exist_ok=True)
-    (folder / f"{pid}.json").write_text(json.dumps({"pid": pid, "sessionId": session_id}))
+    data: dict[str, Any] = {"pid": pid, "sessionId": session_id, "status": status}
+    (folder / f"{pid}.json").write_text(json.dumps(data))

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ccnav"
-version = "0.1.0"
+version = "0.2.0"
 description = "Browse, pin and resume your Claude Code sessions from the terminal"
 readme = "README.md"
 license = "MIT"

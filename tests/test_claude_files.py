@@ -4,13 +4,15 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 from conftest import MakeSession, open_in_terminal, transcript
 
 from ccnav import claude_files
-from ccnav.claude_files import Details, Session
+from ccnav.claude_files import Details, OpenSession, Session
 
 
 def only_session() -> Session:
@@ -201,7 +203,49 @@ def test_open_sessions_need_a_live_process(home: Path) -> None:
     folder: Path = home / ".claude" / "sessions"
     (folder / "broken.json").write_text("{")
     (folder / "list.json").write_text("[]")
-    assert claude_files.open_sessions() == {"alive": os.getpid()}
+    assert claude_files.open_sessions() == {"alive": OpenSession(os.getpid(), "idle")}
+
+
+@pytest.mark.parametrize(
+    ("status", "working", "waiting"),
+    [("busy", True, False), ("waiting", False, True), ("idle", False, False), (3, False, False)],
+)
+def test_what_an_open_session_is_doing(
+    home: Path, status: Any, working: bool, waiting: bool
+) -> None:
+    """An unknown status is just an open session."""
+    open_in_terminal(home, "a", os.getpid(), status)
+    opened: OpenSession = claude_files.open_sessions()["a"]
+    assert (opened.is_working, opened.is_waiting) == (working, waiting)
+
+
+def test_only_changed_files_are_read_again(
+    home: Path, make_session: MakeSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """New, changed and deleted files are noticed, and the rest are not opened."""
+    first: str = make_session("work", "a")
+    second: str = make_session("work", "b")
+    read: list[str] = []
+    real: Callable[..., Session | None] = claude_files.read_session
+
+    def spy(path: Path, folder: str) -> Session | None:
+        """Take note of what is read."""
+        read.append(path.stem)
+        return real(path, folder)
+
+    monkeypatch.setattr(claude_files, "read_session", spy)
+    seen: claude_files.SeenFiles = {}
+    before: list[Session] = claude_files.list_sessions(seen)
+    assert sorted(read) == sorted([first, second])
+    read.clear()
+    assert claude_files.list_sessions(seen) == before
+    assert read == []
+    claude_files.rename_session(transcript(home, "work", first), "new name")
+    third: str = make_session("work", "c")
+    transcript(home, "work", second).unlink()
+    names: set[str] = {item.name for item in claude_files.list_sessions(seen)}
+    assert names == {"new name", "c"}
+    assert sorted(read) == sorted([first, third])
 
 
 def test_folder_names(home: Path) -> None:

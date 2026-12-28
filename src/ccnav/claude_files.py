@@ -77,6 +77,27 @@ class Details:
     last_prompt: str | None
 
 
+@dataclass(frozen=True)
+class OpenSession:
+    """A session that is open in some terminal right now."""
+
+    pid: int
+    status: str | None = None
+
+    @property
+    def is_working(self) -> bool:
+        """Tell whether Claude is busy with the last prompt."""
+        return self.status == "busy"
+
+    @property
+    def is_waiting(self) -> bool:
+        """Tell whether Claude stopped to ask something."""
+        return self.status == "waiting"
+
+
+SeenFiles = dict[Path, tuple[tuple[int, int], Session | None]]
+
+
 def claude_dir() -> Path:
     """Return the folder where Claude Code keeps its data."""
     configured: str | None = os.environ.get("CLAUDE_CONFIG_DIR")
@@ -122,11 +143,28 @@ def clean_line(text: str) -> str:
     return " ".join(clean_text(text).split())
 
 
-def list_sessions() -> list[Session]:
-    """Return every readable session, without repeated ids."""
-    by_id: dict[str, Session] = {}
+def list_sessions(seen: SeenFiles | None = None) -> list[Session]:
+    """Return every readable session, without repeated ids.
+
+    ``seen`` remembers what was read, so that calling again with the same
+    dictionary only reads the files that changed.
+    """
+    before: SeenFiles = {} if seen is None else seen
+    now: SeenFiles = {}
     for path in projects_dir().glob("*/*.jsonl"):
-        session: Session | None = read_session(path, path.parent.name)
+        try:
+            info: os.stat_result = path.stat()
+        except OSError:
+            continue
+        version: tuple[int, int] = (info.st_mtime_ns, info.st_size)
+        known_file: tuple[tuple[int, int], Session | None] | None = before.get(path)
+        if known_file is None or known_file[0] != version:
+            known_file = (version, read_session(path, path.parent.name))
+        now[path] = known_file
+    before.clear()
+    before.update(now)
+    by_id: dict[str, Session] = {}
+    for _, session in now.values():
         if session is None:
             continue
         known: Session | None = by_id.get(session.id)
@@ -201,9 +239,9 @@ def read_details(path: Path) -> Details:
     )
 
 
-def open_sessions() -> dict[str, int]:
-    """Return the sessions open right now, with the process that has each one."""
-    found: dict[str, int] = {}
+def open_sessions() -> dict[str, OpenSession]:
+    """Return the sessions open right now, by id."""
+    found: dict[str, OpenSession] = {}
     for path in (claude_dir() / "sessions").glob("*.json"):
         try:
             data: Any = json.loads(path.read_bytes())
@@ -214,7 +252,8 @@ def open_sessions() -> dict[str, int]:
         session_id: Any = data.get("sessionId")
         pid: Any = data.get("pid")
         if isinstance(session_id, str) and isinstance(pid, int) and _is_running(pid):
-            found[session_id] = pid
+            status: Any = data.get("status")
+            found[session_id] = OpenSession(pid, status if isinstance(status, str) else None)
     return found
 
 

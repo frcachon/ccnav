@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Mapping
 from datetime import datetime, timezone
 
 from rich.cells import cell_len, set_cell_size
@@ -15,7 +15,7 @@ from textual.message import Message
 from textual.scroll_view import ScrollView
 from textual.strip import Strip
 
-from ccnav.claude_files import Session
+from ccnav.claude_files import OpenSession, Session
 from ccnav.store import State
 from ccnav.view import PINNED, Header, Note, Row, SessionRow, ago, display_path
 
@@ -63,6 +63,8 @@ class SessionList(ScrollView, can_focus=True):
         "list--current",
         "list--pin",
         "list--open",
+        "list--working",
+        "list--waiting",
     }
 
     DEFAULT_CSS = """
@@ -78,6 +80,8 @@ class SessionList(ScrollView, can_focus=True):
         & > .list--current { color: $text-success; text-style: bold; }
         & > .list--pin { color: $text-warning; }
         & > .list--open { color: $text-success; }
+        & > .list--working { color: $text-primary; }
+        & > .list--waiting { color: $text-error; }
     }
     """
 
@@ -93,7 +97,7 @@ class SessionList(ScrollView, can_focus=True):
         self.rows: list[Row] = []
         self.index: int = 0
         self.state: State = state
-        self.open_ids: Collection[str] = ()
+        self.opened: Mapping[str, OpenSession] = {}
 
     @property
     def row(self) -> Row | None:
@@ -105,12 +109,20 @@ class SessionList(ScrollView, can_focus=True):
         """Return the selected session, if a session is selected."""
         return self.row.session if isinstance(self.row, SessionRow) else None
 
-    def set_rows(self, rows: list[Row], state: State, open_ids: Collection[str]) -> None:
+    def update_rows(self, rows: list[Row], state: State, opened: Mapping[str, OpenSession]) -> None:
+        """Replace the rows without scrolling back to a selection that was out of sight."""
+        top: int = self.scroll_offset.y
+        in_sight: bool = 0 <= self.index - top < self.scrollable_content_region.height
+        self.set_rows(rows, state, opened)
+        if not in_sight:
+            self.scroll_to(y=top, animate=False, force=True, immediate=True)
+
+    def set_rows(self, rows: list[Row], state: State, opened: Mapping[str, OpenSession]) -> None:
         """Replace the rows, keeping the selection on the same row or near it."""
         previous: Row | None = self.row
         self.rows = rows
         self.state = state
-        self.open_ids = open_ids
+        self.opened = opened
         self._fit_to_rows()
         if isinstance(previous, SessionRow) and self.select(previous.key, previous.session.id):
             return
@@ -226,8 +238,13 @@ class SessionList(ScrollView, can_focus=True):
     def _marks(self, session: Session) -> Text:
         """Draw the marks of a session in a column of fixed width."""
         text: Text = Text()
+        opened: OpenSession | None = self.opened.get(session.id)
+        working: bool = opened is not None and opened.is_working
+        waiting: bool = opened is not None and opened.is_waiting
         for shown, mark, style in (
-            (session.id in self.open_ids, "●", "open"),
+            (working, "◐", "working"),
+            (waiting, "▲", "waiting"),
+            (opened is not None and not working and not waiting, "●", "open"),
             (session.id in self.state.directory_pins, "◆", "pin"),
             (session.id in self.state.global_pins, "★", "pin"),
         ):

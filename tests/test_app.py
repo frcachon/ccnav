@@ -1,7 +1,9 @@
 """Tests that use the interface the way a person does."""
 
+import json
 import os
 from collections.abc import Callable
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -122,6 +124,39 @@ async def test_open_twice_asks_first(
         await press(pilot, "n")
         assert app.is_running
         await press(pilot, "o", "y")
+    assert app.return_value == Launch(str(home / "here"), session_id)
+
+
+async def test_open_goes_to_the_terminal_that_has_it(
+    home: Path, start: StartApp, make_session: MakeSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ccnav stays open, and it works even if the directory is gone."""
+    shown: list[int] = []
+    monkeypatch.setattr(app_module, "show_terminal", lambda pid: shown.append(pid) or True)
+    session_id: str = make_session("here", "a")
+    open_in_terminal(home, session_id, os.getpid())
+    app: CcnavApp = start()
+    async with app.run_test() as pilot:
+        await press(pilot, "o")
+        (home / "here").rmdir()
+        await press(pilot, "enter")
+        assert shown == [os.getpid()] * 2
+        assert "took you there" in messages(app)
+        assert app.is_running
+        assert len(app.screen_stack) == 1
+
+
+async def test_a_closed_session_is_not_looked_for(
+    home: Path, start: StartApp, make_session: MakeSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It checks right then, so a session that was just closed is resumed."""
+    monkeypatch.setattr(app_module, "show_terminal", lambda pid: pytest.fail("looked for it"))
+    session_id: str = make_session("here", "a")
+    open_in_terminal(home, session_id, os.getpid())
+    app: CcnavApp = start()
+    async with app.run_test() as pilot:
+        (home / ".claude" / "sessions" / f"{os.getpid()}.json").unlink()
+        await press(pilot, "o")
     assert app.return_value == Launch(str(home / "here"), session_id)
 
 
@@ -421,6 +456,159 @@ async def test_a_session_that_disappeared(
         await press(pilot, "o")
         assert "no longer there" in messages(app)
         assert names(app) == []
+
+
+async def test_the_list_updates_itself(
+    home: Path, start: StartApp, make_session: MakeSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without pressing anything: new, renamed, opened, closed and deleted sessions."""
+    monkeypatch.setattr(app_module, "REFRESH_SECONDS", 0.05)
+    first: str = make_session("here", "a", hours=5)
+    app: CcnavApp = start()
+
+    async def until(text: str, shown: bool = True) -> None:
+        """Wait for a text to appear on the screen, or to go away."""
+        for _ in range(60):
+            if (text in screen_text(app)) is shown:
+                return
+            await pilot.pause(0.05)
+        raise AssertionError(f"{text!r} did not change:\n{screen_text(app)}")
+
+    async with app.run_test(size=(80, 20)) as pilot:
+        await until("a ")
+        second: str = make_session("here", "just created", hours=0)
+        await until("just created")
+        assert names(app) == ["just created", "a"]
+        assert selected(app) == "a"
+        claude_files.rename_session(transcript(home, "here", first), "other name")
+        await until("other name")
+        for status, mark in (("busy", "◐"), ("waiting", "▲"), ("idle", "●")):
+            open_in_terminal(home, second, os.getpid(), status)
+            await until(f"{mark} just created")
+        (home / ".claude" / "sessions" / f"{os.getpid()}.json").unlink()
+        await until("●", shown=False)
+        transcript(home, "here", second).unlink()
+        await until("just created", shown=False)
+        make_session("brand/new", "elsewhere")
+        await until("~/brand/new")
+        assert selected(app) == "other name"
+
+
+async def test_updating_keeps_what_the_person_was_doing(
+    home: Path, start: StartApp, make_session: MakeSession
+) -> None:
+    """The search, the folds, the pins and the selection stay."""
+    make_session("here", "deploy a", hours=1)
+    make_session("other", "deploy b", hours=2)
+    make_session("third", "c", hours=3)
+    app: CcnavApp = start()
+    async with app.run_test() as pilot:
+        await press(pilot, "end", "space", "home", "down", "g")
+        make_session("third", "c2", hours=0)
+        make_session("here", "deploy c", hours=0)
+        app._look_again()
+        await pilot.pause()
+        assert names(app) == ["deploy a", "deploy c", "deploy a", "deploy b"]
+        assert selected(app) == "deploy a"
+        assert app.session_list.row.key != view.PINNED
+        await press(pilot, "slash", *"dep", "end")
+        make_session("other", "deploy d", hours=0)
+        make_session("other", "nothing", hours=0)
+        app._look_again()
+        await pilot.pause()
+        assert "deploy d" in names(app)
+        assert "nothing" not in names(app)
+        assert app.query_one("#search", Input).value == "dep"
+
+
+async def test_updating_waits_for_dialogs(
+    home: Path, start: StartApp, make_session: MakeSession
+) -> None:
+    """Nothing changes behind a question, and what was typed is not lost."""
+    make_session("here", "a")
+    app: CcnavApp = start()
+    async with app.run_test() as pilot:
+        await press(pilot, "r", *"bc")
+        make_session("here", "new one", hours=0)
+        app._look_again()
+        await pilot.pause()
+        assert names(app) == ["a"]
+        assert app.screen.query_one(Input).value == "abc"
+        await press(pilot, "enter")
+        app._look_again()
+        await pilot.pause()
+        assert names(app) == ["new one", "abc"]
+        assert selected(app) == "abc"
+
+
+async def test_updating_does_not_scroll_back(start: StartApp, make_session: MakeSession) -> None:
+    """Someone reading another part of the list with the mouse is left there."""
+    for number in range(60):
+        make_session("here", f"session {number}", hours=1 + number)
+    app: CcnavApp = start()
+    async with app.run_test(size=(60, 12)) as pilot:
+        await pilot.pause()
+        app.session_list.scroll_to(y=30, animate=False, immediate=True)
+        await pilot.pause()
+        make_session("here", "new one", hours=0)
+        app._look_again()
+        await pilot.pause()
+        assert app.session_list.scroll_offset.y == 30
+        assert selected(app) == "session 0"
+        await press(pilot, "down")
+        assert selected(app) == "session 1"
+        make_session("here", "newer", hours=0)
+        app._look_again()
+        await pilot.pause()
+        check_lines(app)
+
+
+async def test_the_preview_updates(home: Path, start: StartApp, make_session: MakeSession) -> None:
+    """New messages are counted without losing the place in the text."""
+    session_id: str = make_session("here", "a", prompt="line\n" * 200)
+    app: CcnavApp = start()
+
+    async def count(messages: int) -> None:
+        """Wait for the preview to show a number of messages."""
+        for _ in range(60):
+            if f"messages  {messages}" in str(app.query_one("#preview-text", Static).render()):
+                return
+            await pilot.pause(0.05)
+        raise AssertionError(f"never showed {messages} messages")
+
+    async with app.run_test(size=(120, 20)) as pilot:
+        await count(2)
+        app.query_one("#preview").scroll_to(y=9, animate=False, immediate=True)
+        await pilot.pause()
+        entry: dict[str, object] = {
+            "type": "user",
+            "message": {"content": "one more"},
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+        with transcript(home, "here", session_id).open("a") as file:
+            file.write(json.dumps(entry) + "\n")
+        app._look_again()
+        await count(3)
+        assert "one more" in str(app.query_one("#preview-text", Static).render())
+        assert app.query_one("#preview").scroll_offset.y == 9
+
+
+async def test_a_pinned_session_is_protected_when_it_closes(
+    home: Path, start: StartApp, make_session: MakeSession
+) -> None:
+    """ccnav can stay open for days, so the copy cannot wait for the next start."""
+    session_id: str = make_session("here", "a")
+    Store().pin(claude_files.list_sessions()[0], "directory")
+    open_in_terminal(home, session_id, os.getpid())
+    app: CcnavApp = start()
+    async with app.run_test():
+        extra: Path = transcript(home, "here", session_id).with_suffix("") / "new.txt"
+        extra.parent.mkdir()
+        extra.write_text("made while it was open")
+        (home / ".claude" / "sessions" / f"{os.getpid()}.json").unlink()
+        app._look_again()
+    copy: Path = app.store.copies / session_id / session_id / "new.txt"
+    assert copy.read_text() == "made while it was open"
 
 
 async def test_errors_are_shown(

@@ -14,14 +14,14 @@ You need Python 3.10 or later, macOS or Linux, and Claude Code.
 uv tool install ccnav
 ```
 
-`pipx install ccnav` works too.
+`pipx install ccnav` works too. To update it, run `uv tool upgrade ccnav`.
 
 ## Keys
 
 | Key | Action |
 |---|---|
 | `↑` `↓` | Move |
-| `Enter`, `o` | Open the session in its directory |
+| `Enter`, `o` | Open the session in its directory, or go to it if it is already open |
 | `p` | Pin or unpin in its directory `◆` |
 | `g` | Pin or unpin globally `★` |
 | `r` | Rename, like `/rename` inside Claude Code |
@@ -37,9 +37,21 @@ uv tool install ccnav
 | `?` | Help |
 | `q` | Quit |
 
-A `●` marks the sessions that are open right now. Close them before renaming or deleting them.
-
 When you leave Claude Code you are back in the directory where you ran `ccnav`.
+
+## Open sessions
+
+The list updates itself every two seconds, so you can leave ccnav open in a panel and see what each session is doing:
+
+| Mark | Meaning |
+|---|---|
+| `◐` | Claude is working |
+| `▲` | Claude is waiting for you, for example to accept a permission |
+| `●` | Open and quiet |
+
+Press `Enter` on one of them to go to its terminal. This works when ccnav runs inside [tmux](https://github.com/tmux/tmux) or [cmux](https://cmux.com). In other terminals, ccnav asks whether to open the session a second time.
+
+Close a session before renaming or deleting it.
 
 ## Pinned sessions are protected
 

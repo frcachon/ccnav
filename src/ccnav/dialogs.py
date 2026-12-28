@@ -19,7 +19,7 @@ from ccnav.view import ago, display_path
 
 KEYS: list[tuple[str, str]] = [
     ("↑ ↓", "Move"),
-    ("Enter, o", "Open the session in its directory"),
+    ("Enter, o", "Open the session in its directory, or go to it if it is already open"),
     ("p", "Pin or unpin in its directory  ◆"),
     ("g", "Pin or unpin globally  ★"),
     ("r", "Rename"),
@@ -37,7 +37,9 @@ KEYS: list[tuple[str, str]] = [
 ]
 
 HELP_NOTES: str = (
-    "●  open right now in another terminal\n\n"
+    "Open right now in another terminal:\n"
+    "●  quiet    ◐  working    ▲  waiting for you\n"
+    "ccnav can take you to them inside tmux and cmux.\n\n"
     "Pinned sessions keep a protected copy, so they survive Claude Code's automatic cleanup."
 )
 

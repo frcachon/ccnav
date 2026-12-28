@@ -20,10 +20,11 @@ from textual.widgets import Input, Static
 from textual.worker import Worker, get_current_worker
 
 from ccnav import claude_files, view
-from ccnav.claude_files import Details, Session
+from ccnav.claude_files import Details, OpenSession, SeenFiles, Session
 from ccnav.dialogs import ConfirmDialog, HelpDialog, RenameDialog, TrashDialog
 from ccnav.session_list import SessionList, fit
 from ccnav.store import Scope, Store
+from ccnav.terminals import show_terminal
 
 SESSION_HINTS: list[tuple[str, str]] = [
     ("o", "open"),
@@ -49,6 +50,7 @@ HEADER_HINTS: list[tuple[str, str]] = [
 ]
 LAST_HINTS: list[tuple[str, str]] = [("?", "help"), ("q", "quit")]
 PREVIEW_DELAY: float = 0.12
+REFRESH_SECONDS: float = 2.0
 
 
 @dataclass(frozen=True)
@@ -166,10 +168,13 @@ class CcnavApp(App[Launch]):
         self.show_hidden: bool = False
         self.query_text: str = ""
         self.sessions: list[Session] = []
-        self.open_ids: dict[str, int] = {}
-        self.details: dict[str, Details] = {}
-        self.unprotected: int = 0
+        self.opened: dict[str, OpenSession] = {}
+        self.seen: SeenFiles = {}
+        self.details: dict[str, tuple[Session, Details]] = {}
+        self.reading: str | None = None
+        self.previewed: str | None = None
         self._read_sessions()
+        self.unprotected: int = self.store.protect_pinned(self.sessions)
 
     @property
     def session_list(self) -> SessionList:
@@ -194,6 +199,7 @@ class CcnavApp(App[Launch]):
         self._show_rows()
         self.session_list.select_first(current)
         self.session_list.focus()
+        self.set_interval(REFRESH_SECONDS, self._look_again)
         if self.unprotected:
             self.notify(
                 f"Could not update the protected copy of {self.unprotected} pinned sessions",
@@ -213,12 +219,17 @@ class CcnavApp(App[Launch]):
         self.action_open()
 
     def action_open(self) -> None:
-        """Close ccnav and resume the selected session in its directory."""
+        """Close ccnav and resume the selected session, or go to it if it is already open."""
         session: Session | None = self._usable_session()
-        if session is None or not self._directory_exists(session.cwd):
+        if session is None:
             return
-        pid: int | None = self.open_ids.get(session.id)
-        if pid is None:
+        opened: OpenSession | None = self.opened.get(session.id)
+        if opened is not None and show_terminal(opened.pid):
+            self.notify("It was already open, so ccnav took you there", markup=False)
+            return
+        if not self._directory_exists(session.cwd):
+            return
+        if opened is None:
             self._resume(session)
             return
 
@@ -227,7 +238,7 @@ class CcnavApp(App[Launch]):
             if accepted is True:
                 self._resume(session)
 
-        text: str = f"{session.name}\n\nAnother terminal has it open (process {pid})."
+        text: str = f"{session.name}\n\nAnother terminal has it open (process {opened.pid})."
         self.push_screen(ConfirmDialog("Open it here too?", text), resume)
 
     def action_new(self) -> None:
@@ -395,11 +406,25 @@ class CcnavApp(App[Launch]):
         self.action_choose()
 
     def _read_sessions(self) -> None:
-        """Read the sessions and bring the protected copies up to date."""
-        self.sessions = claude_files.list_sessions()
-        self.open_ids = claude_files.open_sessions()
-        self.unprotected = self.store.protect_pinned(self.sessions)
+        """Read the sessions that changed and which ones are open."""
+        self.sessions = claude_files.list_sessions(self.seen)
         self.sessions += self.store.saved_copies(session.id for session in self.sessions)
+        self.opened = claude_files.open_sessions()
+
+    def _look_again(self) -> None:
+        """Show what changed on disk. Nothing moves while a dialog is open."""
+        if len(self.screen_stack) > 1:
+            return
+        sessions: list[Session] = self.sessions
+        opened: dict[str, OpenSession] = self.opened
+        self._read_sessions()
+        closed: set[str] = opened.keys() - self.opened.keys()
+        self.store.protect_pinned(item for item in self.sessions if item.id in closed)
+        if self.sessions == sessions and self.opened == opened:
+            self.session_list.refresh()
+            self._show_preview()
+            return
+        self._show_rows(keep_view=True)
 
     def _visible(self) -> list[Session]:
         """Return the sessions to show, before searching."""
@@ -411,13 +436,16 @@ class CcnavApp(App[Launch]):
         """Return the directories to show, before searching."""
         return view.group_sessions(self._visible(), self.store.state, self.here)
 
-    def _show_rows(self) -> None:
-        """Rebuild the list."""
+    def _show_rows(self, keep_view: bool = False) -> None:
+        """Rebuild the list, and scroll to the selection unless told to keep the view."""
         visible: list[Session] = self._visible()
         rows: list[view.Row] = view.build_rows(
             visible, self.store.state, self.here, self.query_text
         )
-        self.session_list.set_rows(rows, self.store.state, self.open_ids)
+        if keep_view:
+            self.session_list.update_rows(rows, self.store.state, self.opened)
+        else:
+            self.session_list.set_rows(rows, self.store.state, self.opened)
         folders: int = len({session.folder for session in visible})
         parts: list[str] = [_count(len(visible), "session"), _count(folders, "directory")]
         if hidden := len(self.sessions) - len(visible):
@@ -430,13 +458,16 @@ class CcnavApp(App[Launch]):
         """Show what is known about the selected row, and read the rest."""
         session: Session | None = self.session_list.session
         text: Static = self.query_one("#preview-text", Static)
+        shown: str | None = session.id if session else None
+        if shown != self.previewed:
+            self.previewed = shown
+            self.query_one("#preview").scroll_home(animate=False)
         if session is None:
             text.update(self._describe_section())
             return
-        known: Details | None = self.details.get(session.id)
-        text.update(_describe(session, known, self.open_ids.get(session.id)))
-        self.query_one("#preview").scroll_home(animate=False)
-        if known is None:
+        known: tuple[Session, Details] | None = self.details.get(session.id)
+        text.update(_describe(session, known[1] if known else None, self.opened.get(session.id)))
+        if known is None or known[0] != session:
             self.set_timer(PREVIEW_DELAY, lambda: self._read_details_of(session))
 
     def _describe_section(self) -> Text:
@@ -449,8 +480,11 @@ class CcnavApp(App[Launch]):
         return text
 
     def _read_details_of(self, session: Session) -> None:
-        """Read a transcript if its session is still the selected one."""
-        if self.is_running and self.session_list.session == session:
+        """Read a transcript if its session is still selected and nobody is reading it."""
+        if not self.is_running or self.session_list.session != session:
+            return
+        if self.reading != session.id:
+            self.reading = session.id
             self._read_details(session)
 
     @work(thread=True, exclusive=True, group="details")
@@ -463,7 +497,8 @@ class CcnavApp(App[Launch]):
 
     def _details_ready(self, session: Session, details: Details) -> None:
         """Remember the details and show them if they are still relevant."""
-        self.details[session.id] = details
+        self.reading = None
+        self.details[session.id] = (session, details)
         if self.session_list.session is not None and self.session_list.session.id == session.id:
             self._show_preview()
 
@@ -490,7 +525,7 @@ class CcnavApp(App[Launch]):
         session: Session | None = self.session_list.session
         if session is None:
             return None
-        self.open_ids = claude_files.open_sessions()
+        self.opened = claude_files.open_sessions()
         if session.path.is_file():
             return session
         self.notify("That session is no longer there", severity="warning", markup=False)
@@ -500,12 +535,12 @@ class CcnavApp(App[Launch]):
 
     def _is_busy(self, session: Session, advice: str) -> bool:
         """Tell whether a session is open elsewhere, and say so."""
-        self.open_ids = claude_files.open_sessions()
-        pid: int | None = self.open_ids.get(session.id)
-        if pid is None:
+        self.opened = claude_files.open_sessions()
+        opened: OpenSession | None = self.opened.get(session.id)
+        if opened is None:
             return False
         self.notify(
-            f"It is open in another terminal (process {pid}). {advice}",
+            f"It is open in another terminal (process {opened.pid}). {advice}",
             severity="warning",
             markup=False,
         )
@@ -573,7 +608,7 @@ def _count(number: int, noun: str) -> str:
     return f"{number} {noun[:-1]}ies" if noun.endswith("y") else f"{number} {noun}s"
 
 
-def _describe(session: Session, details: Details | None, pid: int | None) -> Text:
+def _describe(session: Session, details: Details | None, opened: OpenSession | None) -> Text:
     """Describe a session for the preview."""
     now: datetime = datetime.now(timezone.utc)
     text: Text = Text().append(f"{session.name}\n", "bold")
@@ -585,7 +620,7 @@ def _describe(session: Session, details: Details | None, pid: int | None) -> Tex
         ("messages", str(details.messages) if details else "…"),
         ("created", f"{session.created.astimezone():%b %d %Y, %H:%M}" if session.created else None),
         ("last", view.ago(session.updated, now)),
-        ("open", f"in process {pid}" if pid else None),
+        ("open", _describe_open(opened) if opened else None),
         ("copy", "only the protected copy is left" if session.saved_copy else None),
     ]
     for label, value in facts:
@@ -599,6 +634,16 @@ def _describe(session: Session, details: Details | None, pid: int | None) -> Tex
             text.append(f"\n{label}\n", "bold")
             text.append(f"{prompt}\n")
     return text
+
+
+def _describe_open(opened: OpenSession) -> str:
+    """Describe what an open session is doing."""
+    doing: str = "quiet"
+    if opened.is_working:
+        doing = "working"
+    elif opened.is_waiting:
+        doing = "waiting for you"
+    return f"{doing}, in process {opened.pid}"
 
 
 def _copy_with_system_tool(text: str) -> bool:
